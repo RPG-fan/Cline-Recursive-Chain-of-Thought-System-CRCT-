@@ -4,9 +4,11 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# Caches that hold non-serializable objects (e.g. tree_sitter.Tree) and should
-# never be persisted to disk.  These are ephemeral, in-memory-only caches.
-NON_PERSISTENT_CACHES: Set[str] = {"ts_ast_cache"}
+# Caches that hold non-serializable objects (e.g. tree_sitter.Tree) or large
+# reconstructible text buffers and should never be persisted to disk.
+# Note: aggregation_v2_gi MUST stay persistent because export_explorer_graph.py
+# reads aggregation_v2_gi.pkl.gz from disk.
+NON_PERSISTENT_CACHES: Set[str] = {"ts_ast_cache", "file_content_reads"}
 
 # Keys that may appear inside cached dict values but cannot be pickled.
 # They are stripped from dict-valued cache entries before serialization.

@@ -58,20 +58,12 @@ def compress(s: str) -> str:
     return COMPRESSION_PATTERN.sub(lambda m: m.group(1) + str(len(m.group())), s)
 
 
-@cached("grid_decompress", key_func=lambda s: f"decompress:{s}")
-def decompress(s: str) -> str:
-    """
-    Decompress a Run-Length Encoded dependency string with caching.
-
-    Args:
-        s: Compressed string (e.g., "n5p3d2")
-    Returns:
-        Decompressed string (e.g., "nnnnnpppdd")
-    """
+def _decompress_raw(s: str) -> str:
+    """Decompress a Run-Length Encoded dependency string without cache access."""
     if not s or (len(s) <= 3 and not any(c.isdigit() for c in s)):
         return s
 
-    result = []
+    result: List[str] = []
     i = 0
     while i < len(s):
         if i + 1 < len(s) and s[i + 1].isdigit():
@@ -80,12 +72,40 @@ def decompress(s: str) -> str:
             while j < len(s) and s[j].isdigit():
                 j += 1
             count = int(s[i + 1 : j])
-            result += char * count
+            result.append(char * count)
             i = j
         else:
-            result += s[i]
+            result.append(s[i])
             i += 1
     return "".join(result)
+
+
+@cached("grid_decompress", key_func=lambda s: f"decompress:{s}")
+def _decompress_cached(s: str) -> str:
+    return _decompress_raw(s)
+
+
+def decompress(s: str) -> str:
+    """
+    Decompress a Run-Length Encoded dependency string with caching.
+
+    Falls back to direct uncached decompression if cache lookup/storage fails.
+
+    Args:
+        s: Compressed string (e.g., "n5p3d2")
+    Returns:
+        Decompressed string (e.g., "nnnnnpppdd")
+    """
+    try:
+        return _decompress_cached(s)
+    except Exception as e:
+        logger.warning(
+            f"grid_decompress cache fallback triggered ({type(e).__name__}: {e}); decompressing directly."
+        )
+        return _decompress_raw(s)
+
+
+decompress.__wrapped__ = _decompress_raw  # type: ignore[attr-defined]
 
 
 # --- Grid Creation ---

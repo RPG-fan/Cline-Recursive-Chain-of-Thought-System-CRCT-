@@ -22,10 +22,10 @@ def temp_dir(tmp_path):
     return tmp_path
 
 
-
 def _cached(cache, key):
     """In either layer: L1 is no longer flushed to L2 on every get_cache() call."""
     return key in cache.data or key in cache.l1_data
+
 
 def test_track_path_args(temp_dir, clear_cache):
     test_file = temp_dir / "test_file.txt"
@@ -252,3 +252,235 @@ def test_grid_cache_deterministic_hash(clear_cache):
     cache_deps = cache_manager.get_cache("grid_dependencies")
     expected_cache_key_deps = f"grid_deps:{expected_hash}:1A1:{':'.join(sort_key_strings_hierarchically([ki.key_string for ki in keys]))}"
     assert _cached(cache_deps, expected_cache_key_deps)
+
+
+def test_loaded_persistent_entries_keep_no_expiry(clear_cache):
+    """Entries loaded from disk keep expiry=None and survive >600s cleanup cycles."""
+    import gzip
+    import os
+    import pickle
+    import cline_utils.dependency_system.utils.cache_manager as cm
+
+    cache_path = os.path.join(cm.CACHE_DIR, "aggregation_v2_gi.pkl.gz")
+    with gzip.open(cache_path, "wb") as f:
+        pickle.dump(
+            {
+                "data": {"agg_v2_gi:k1": {("1A1", "1A2"): ("x", {"t.md"})}},
+                "dependencies": {},
+            },
+            f,
+        )
+
+    cm.cache_manager._load_persistent_caches()
+    loaded_cache = cm.cache_manager.caches["aggregation_v2_gi"]
+    assert "agg_v2_gi:k1" in loaded_cache.data
+    assert loaded_cache.data["agg_v2_gi:k1"][2] is None
+
+    loaded_cache.cleanup_expired()
+    assert "agg_v2_gi:k1" in loaded_cache.data
+
+
+def test_pending_dealias_preserves_modified_flag(clear_cache, monkeypatch):
+    """Trimming on load keeps modified=True across deferred project_symbol_map_data de-aliasing."""
+    import gzip
+    import os
+    import pickle
+    import cline_utils.dependency_system.utils.cache_manager as cm
+
+    monkeypatch.setattr(cm, "dealias_data", lambda raw, _name: dict(raw))
+
+    cache_path = os.path.join(cm.CACHE_DIR, "project_symbol_map_data.pkl.gz")
+    raw_entries = {
+        "project_symbol_map:100.0": {"a": 1},
+        "project_symbol_map:200.0": {"b": 2},
+        "project_symbol_map:300.0": {"c": 3},
+        "project_symbol_map:missing": {"m": 0},
+    }
+    with gzip.open(cache_path, "wb") as f:
+        pickle.dump({"data": raw_entries, "dependencies": {}}, f)
+
+    cm.cache_manager._load_persistent_caches()
+    loaded = cm.cache_manager.caches["project_symbol_map_data"]
+    assert loaded.modified is True
+    assert len(loaded.data) == 2
+
+    rebuilt = cm.cache_manager.get_cache("project_symbol_map_data")
+    assert rebuilt.modified is True
+    assert set(rebuilt.data.keys()) == {
+        "project_symbol_map:200.0",
+        "project_symbol_map:300.0",
+    }
+    assert all(meta[2] is None for meta in rebuilt.data.values())
+
+
+def test_deduplicate_loaded_entries_prefers_newest_timestamps(clear_cache):
+    """':missing' passthrough keys and older schema versions must never displace newest valid entries."""
+    symbol_map_raw = {
+        "project_symbol_map:100.0": {"old": True},
+        "project_symbol_map:200.0": {"mid": True},
+        "project_symbol_map:missing": {"missing": True},
+        "project_symbol_map:300.0": {"new": True},
+    }
+    dedup_sym = cache_manager._deduplicate_loaded_entries(
+        "project_symbol_map_data", symbol_map_raw, max_size=2
+    )
+    assert dedup_sym == {
+        "project_symbol_map:200.0": {"mid": True},
+        "project_symbol_map:300.0": {"new": True},
+    }
+
+    file_analysis_raw = {
+        "analyze_file:v2:H:/repo/a.py:999.0:False": {"v": "stale_v2_for_a"},
+        "analyze_file:v2:H:/repo/deleted.py:500.0:False": {"v": "stale_v2_only"},
+        "analyze_file:v3:H:/repo/a.py:0:False": {"v": "absent_mtime_zero"},
+        "analyze_file:v3:H:/repo/a.py:100.0:False": {"v": 1},
+        "analyze_file:v3:H:/repo/a.py:200.0:False": {"v": 2},
+    }
+    dedup_fa = cache_manager._deduplicate_loaded_entries(
+        "file_analysis", file_analysis_raw, max_size=10
+    )
+    assert dedup_fa == {"analyze_file:v3:H:/repo/a.py:200.0:False": {"v": 2}}
+
+
+def test_l1_max_size_capped_by_max_size_and_flush_coherence(clear_cache):
+    """Caches with max_size < 10 cap l1_max_size to max_size and keep L1/L2 coherent on flush."""
+    agg_cache = cache_manager.get_cache("aggregation_v2_gi")
+    assert agg_cache.max_size == 1
+    assert agg_cache.l1_max_size == 1
+
+    sym_cache = cache_manager.get_cache("project_symbol_map_data")
+    assert sym_cache.max_size == 2
+    assert sym_cache.l1_max_size == 2
+
+    sym_cache.set("project_symbol_map:100.0", {"v": 1})
+    sym_cache.set("project_symbol_map:200.0", {"v": 2})
+    sym_cache.set("project_symbol_map:300.0", {"v": 3})
+    sym_cache.flush()
+
+    assert len(sym_cache.data) <= 2
+    assert len(sym_cache.l1_data) <= 2
+    assert "project_symbol_map:300.0" in sym_cache.data
+    assert set(sym_cache.l1_data.keys()).issubset(set(sym_cache.data.keys()))
+
+
+def test_pending_dealias_preserves_raw_cache_on_dealias_error(clear_cache, monkeypatch):
+    """If dealias_data raises unexpectedly, the pre-existing raw cache data is not wiped beforehand."""
+    import gzip
+    import os
+    import pickle
+    import cline_utils.dependency_system.utils.cache_manager as cm
+
+    cache_path = os.path.join(cm.CACHE_DIR, "project_symbol_map_data.pkl.gz")
+    with gzip.open(cache_path, "wb") as f:
+        pickle.dump(
+            {"data": {"project_symbol_map:100.0": {"1A1": {}}}, "dependencies": {}},
+            f,
+        )
+
+    cm.cache_manager._load_persistent_caches()
+
+    def boom_dealias(_raw, _name):
+        raise RuntimeError("unexpected dealias failure")
+
+    monkeypatch.setattr(cm, "dealias_data", boom_dealias)
+    with pytest.raises(RuntimeError, match="unexpected dealias failure"):
+        cm.cache_manager.get_cache("project_symbol_map_data")
+
+    assert (
+        "project_symbol_map:100.0"
+        in cm.cache_manager.caches["project_symbol_map_data"].data
+    )
+
+
+def test_aggregate_all_dependencies_priority_and_origin_parity(
+    clear_cache, monkeypatch
+):
+    """aggregate_all_dependencies resolves intra/inter-tracker priorities and merges origins."""
+    from cline_utils.dependency_system.core.key_manager import KeyInfo
+    import cline_utils.dependency_system.utils.tracker_utils as tu
+
+    monkeypatch.setattr(tu, "runtime_aggregation_cache", None)
+
+    ki1 = KeyInfo("1A1", "H:/repo/src/a.py", "H:/repo/src", 1, False)
+    ki2 = KeyInfo("1A2", "H:/repo/src/b.py", "H:/repo/src", 1, False)
+    ki3 = KeyInfo("1A3", "H:/repo/src/c.py", "H:/repo/src", 1, False)
+    global_map = {ki.norm_path: ki for ki in (ki1, ki2, ki3)}
+    pmi = {ki.norm_path: (ki.key_string, ki.key_string) for ki in (ki1, ki2, ki3)}
+
+    fake_trackers = {
+        "H:/repo/t1.md": {
+            "definitions_ordered": [
+                ("1A1", ki1.norm_path),
+                ("1A2", ki2.norm_path),
+                ("1A3", ki3.norm_path),
+            ],
+            "grid_headers_ordered": ["1A1", "1A2", "1A3"],
+            # Row 0 (1A1): 'o', 's' to 1A2, '<' to 1A3
+            # Row 1 (1A2): '>' to 1A1, 'o', 'p' to 1A3
+            # Row 2 (1A3): '>' to 1A1, 'p' to 1A2, 'o'
+            "grid_rows_ordered": [
+                ("1A1", "os<"),
+                ("1A2", ">op"),
+                ("1A3", ">po"),
+            ],
+        },
+        "H:/repo/t2.md": {
+            "definitions_ordered": [
+                ("1A1", ki1.norm_path),
+                ("1A2", ki2.norm_path),
+                ("1A3", ki3.norm_path),
+            ],
+            "grid_headers_ordered": ["1A1", "1A2", "1A3"],
+            # Row 0 (1A1): 'o', 'x' to 1A2 (higher priority than 's'), '<' to 1A3 (same char -> union origins)
+            "grid_rows_ordered": [
+                ("1A1", "ox<"),
+                ("1A2", "xop"),
+                ("1A3", ">po"),
+            ],
+        },
+    }
+
+    monkeypatch.setattr(
+        tu,
+        "read_tracker_file_structured",
+        lambda path: fake_trackers[path],
+    )
+
+    result = tu.aggregate_all_dependencies(
+        {"H:/repo/t1.md", "H:/repo/t2.md"},
+        pmi,
+        global_map,
+        show_progress=False,
+    )
+
+    # Higher priority 'x' in t2 overrides 's' in t1 for (1A1, 1A2)
+    assert result[("1A1", "1A2")] == ("x", {"H:/repo/t2.md"})
+    assert result[(ki1.norm_path, ki2.norm_path)] == ("x", {"H:/repo/t2.md"})
+
+    # Identical char '<' in both t1 and t2 unions origin sets for (1A1, 1A3)
+    assert result[("1A1", "1A3")] == ("<", {"H:/repo/t1.md", "H:/repo/t2.md"})
+    assert result[(ki1.norm_path, ki3.norm_path)] == (
+        "<",
+        {"H:/repo/t1.md", "H:/repo/t2.md"},
+    )
+
+
+def test_decompress_cache_exception_fallback_and_wrapped(caplog, monkeypatch):
+    """decompress() logs a warning and falls back to _decompress_raw on cache errors."""
+    import logging
+    import cline_utils.dependency_system.core.dependency_grid as dg
+
+    assert dg.decompress.__wrapped__ is dg._decompress_raw  # type: ignore[attr-defined]
+
+    def broken_cached(_s: str) -> str:
+        raise RuntimeError("boom cache")
+
+    monkeypatch.setattr(dg, "_decompress_cached", broken_cached)
+    with caplog.at_level(logging.WARNING, logger=dg.logger.name):
+        assert dg.decompress("n3p2o") == "nnnppo"
+
+    assert any(
+        "grid_decompress cache fallback triggered" in rec.message
+        and rec.levelname == "WARNING"
+        for rec in caplog.records
+    )

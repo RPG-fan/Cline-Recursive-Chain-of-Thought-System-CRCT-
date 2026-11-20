@@ -40,7 +40,15 @@ DEFAULT_TTL = 600
 CACHE_SIZES = {
     "reranking": 35000,  # Reranking results
     "reranker_history": 200,  # Historical pairs (Set/List)
-    "aggregation_v2_gi": 1000000,
+    "aggregation_v2_gi": 1,  # Only keep the latest aggregated dependency graph snapshot
+    "project_symbol_map_data": 2,  # Only keep current + previous symbol map
+    "file_analysis": 1500,
+    "file_content_reads": 1000,
+    "tracker_data_structured": 300,
+    "grid_dependencies": 2500,
+    "grid_decompress": 25000,
+    "grid_compress": 25000,
+    "grid_validation": 10000,
     "default": DEFAULT_MAX_SIZE,
 }
 
@@ -120,7 +128,9 @@ class Cache:
             OrderedDict()
         )
         self.l1_deps: Dict[str, Tuple[Optional[List[str]], Optional[int]]] = {}
-        self.l1_max_size: int = max(10, min(500, self.max_size // 10))
+        self.l1_max_size: int = max(
+            1, min(self.max_size, max(10, min(500, self.max_size // 10)))
+        )
 
         # Enhanced features
         self.lock = threading.RLock()  # Thread safety
@@ -188,7 +198,12 @@ class Cache:
             self.metrics.l2_hits += 1
 
             # Decompress if necessary
-            if isinstance(value, bytes) and self.enable_compression:
+            if (
+                isinstance(value, bytes)
+                and len(value) >= 2
+                and value[:2] == b"\x1f\x8b"
+                and self.enable_compression
+            ):
                 value = self._decompress_value(value)
 
             # Populate Layer 1 with this item (marked as clean/not dirty)
@@ -223,18 +238,31 @@ class Cache:
     def _estimate_size(self, value: Any) -> int:
         """Estimate size of a value in bytes."""
         try:
-            if isinstance(value, str):
-                return len(value.encode("utf-8"))
-            elif isinstance(value, bytes):
+            if isinstance(value, (bytes, bytearray)):
                 return len(value)
+            elif isinstance(value, str):
+                return len(value.encode("utf-8", errors="ignore"))
+            elif isinstance(value, (int, float, bool)) or value is None:
+                return 28
+            elif isinstance(value, dict) and len(value) > 5000:
+                return len(value) * 120
             else:
                 return len(pickle.dumps(value))
-        except:
+        except Exception:
             return len(str(value))
 
     def _should_compress(self, key: str, value: Any) -> bool:
         """Determine if value should be compressed."""
         if not self.enable_compression:
+            return False
+
+        if isinstance(value, (int, float, bool)) or value is None:
+            return False
+        if isinstance(value, (str, bytes)) and len(value) < self.compression_threshold:
+            return False
+        if isinstance(value, dict) and len(value) > 50000:
+            # Avoid multi-second triple-pickling/gzipping of huge aggregation dicts in memory;
+            # persistence already writes via gzip.open().
             return False
 
         size = self._estimate_size(value)
@@ -248,7 +276,7 @@ class Cache:
             compressed = gzip.compress(pickle.dumps(value))
             ratio = len(compressed) / size
             return ratio < (1 - COMPRESSION_MIN_SAVINGS)
-        except:
+        except Exception:
             return False
 
     def _evict_l1_oldest(self) -> None:
@@ -272,8 +300,12 @@ class Cache:
                 if is_dirty:
                     deps, ttl = self.l1_deps.get(key, (None, None))
                     self._set_l2(key, value, deps, ttl, expiry=expiry)
-                    # Mark as clean/non-dirty in L1
-                    self.l1_data[key] = (value, expiry, False)
+                    # Mark as clean/non-dirty in L1 only if still resident
+                    if key in self.l1_data and key in self.data:
+                        self.l1_data[key] = (value, expiry, False)
+                    else:
+                        self.l1_data.pop(key, None)
+                        self.l1_deps.pop(key, None)
 
     def set(
         self,
@@ -317,8 +349,14 @@ class Cache:
         # Calculate size for metrics
         size_estimate = self._estimate_size(value)
 
-        # Evict if necessary
-        if len(self.data) >= self.max_size:
+        # If replacing an existing key, subtract old size; otherwise evict if at capacity
+        if key in self.data:
+            old_val = self.data[key][0]
+            old_size = self._estimate_size(old_val)
+            self.metrics.total_size_bytes = max(
+                0, self.metrics.total_size_bytes - old_size
+            )
+        elif len(self.data) >= self.max_size:
             self._evict_items()
 
         # Set with new metadata
@@ -328,7 +366,8 @@ class Cache:
                 if ttl != 0
                 else None
             )
-        self.data[key] = (value, time.time(), expiry)
+        now = time.time()
+        self.data[key] = (value, now, expiry)
         self.metrics.total_size_bytes += size_estimate
 
         # Track dependencies
@@ -342,34 +381,42 @@ class Cache:
                 self.reverse_deps[key].append(dep)
 
     def _evict_items(self) -> None:
-        """Enhanced eviction with multiple policies."""
-        items_to_evict = len(self.data) - self.max_size
-
-        if items_to_evict <= 0:
+        """Enhanced eviction with batch headroom to avoid per-insert L2 thrashing."""
+        if len(self.data) < self.max_size:
             return
 
+        # Evict enough entries to bring len(self.data) below max_size with a 10% headroom batch
+        batch_target = max(1, self.max_size // 10)
+        items_to_evict = max(1, (len(self.data) - self.max_size) + batch_target)
+
+        # Prefer evicting L2-only keys so active/dirty L1 entries stay intact
+        candidate_keys = [k for k in self.data.keys() if k not in self.l1_data]
+        if len(candidate_keys) < items_to_evict:
+            candidate_keys = list(self.data.keys())
+
         if self.eviction_policy == EvictionPolicy.LFU:
-            # Evict least frequently used items
             freq_items = sorted(
-                self.data.keys(), key=lambda k: self.metrics.access_count.get(k, 0)
+                candidate_keys, key=lambda k: self.metrics.access_count.get(k, 0)
             )
             keys_to_evict = freq_items[:items_to_evict]
         elif self.eviction_policy == EvictionPolicy.FIFO:
-            # Evict first in, first out
-            keys_to_evict = list(self.data.keys())[:items_to_evict]
+            keys_to_evict = candidate_keys[:items_to_evict]
         elif self.eviction_policy == EvictionPolicy.RANDOM:
             import random
 
-            keys = list(self.data.keys())
-            keys_to_evict = random.sample(keys, min(items_to_evict, len(keys)))
+            keys_to_evict = random.sample(
+                candidate_keys, min(items_to_evict, len(candidate_keys))
+            )
         else:  # LRU or ADAPTIVE
-            # For LRU/ADAPTIVE, use access time sorting
             time_sorted = sorted(
-                self.data.keys(), key=lambda k: self.data[k][1]  # access_time
+                candidate_keys,
+                key=lambda k: max(
+                    self.data[k][1], self.metrics.last_access.get(k, 0.0)
+                ),
             )
             keys_to_evict = time_sorted[:items_to_evict]
 
-        # Remove evicted items
+        # Remove evicted items from L2 cleanly
         for key in keys_to_evict:
             self.remove_key(key)
             self.metrics.evictions += 1
@@ -416,74 +463,80 @@ class Cache:
             )
 
     def remove_key(self, key: str) -> None:
-        self.modified = True
-        try:
-            # 1. Remove from Layer 1
-            self.l1_data.pop(key, None)
-            self.l1_deps.pop(key, None)
+        with self.lock:
+            self.modified = True
+            try:
+                # 1. Remove from Layer 1
+                self.l1_data.pop(key, None)
+                self.l1_deps.pop(key, None)
+                self.metrics.last_access.pop(key, None)
+                self.metrics.access_count.pop(key, None)
 
-            # 2. Remove from Layer 2
-            if key in self.data:
-                # Update size metrics before removal
-                value, _, _ = self.data[key]
-                size = self._estimate_size(value)
-                del self.data[key]
-                self.metrics.total_size_bytes = max(
-                    0, self.metrics.total_size_bytes - size
-                )
+                # 2. Remove from Layer 2
+                if key in self.data:
+                    # Update size metrics before removal
+                    value, _, _ = self.data[key]
+                    size = self._estimate_size(value)
+                    del self.data[key]
+                    self.metrics.total_size_bytes = max(
+                        0, self.metrics.total_size_bytes - size
+                    )
 
-            # Clean up reverse dependencies: remove 'key' from the dependency lists of its dependents
-            if key in self.reverse_deps:
-                for dependent_key in list(
-                    self.reverse_deps.get(key, [])
-                ):  # Iterate a copy
-                    if (
-                        dependent_key in self.dependencies
-                    ):  # Check if dependent_key still in self.dependencies
-                        try:
-                            self.dependencies[dependent_key].remove(key)
-                            if not self.dependencies[dependent_key]:
-                                del self.dependencies[dependent_key]
-                        except (ValueError, KeyError):
-                            pass  # Item already removed or dep dict changed
-                try:
-                    del self.reverse_deps[key]  # Remove key from reverse_deps itself
-                except KeyError:
-                    pass
+                # Clean up reverse dependencies: remove 'key' from the dependency lists of its dependents
+                if key in self.reverse_deps:
+                    for dependent_key in list(
+                        self.reverse_deps.get(key, [])
+                    ):  # Iterate a copy
+                        if (
+                            dependent_key in self.dependencies
+                        ):  # Check if dependent_key still in self.dependencies
+                            try:
+                                self.dependencies[dependent_key].remove(key)
+                                if not self.dependencies[dependent_key]:
+                                    del self.dependencies[dependent_key]
+                            except (ValueError, KeyError):
+                                pass  # Item already removed or dep dict changed
+                    try:
+                        del self.reverse_deps[
+                            key
+                        ]  # Remove key from reverse_deps itself
+                    except KeyError:
+                        pass
 
-        except KeyError:
-            pass
+            except KeyError:
+                pass
 
     def cleanup_expired(self) -> None:
         """Remove all expired entries."""
-        self.flush()
-        current_time = time.time()
-        try:
-            items_to_check = list(self.data.items())
-        except RuntimeError:
-            logger.warning(
-                f"Cache '{self.name}': RuntimeError getting items for cleanup, likely high contention. Skipping this cleanup cycle."
-            )
-            return
-
-        expired_keys_to_remove = [
-            k
-            for k, (_, _, expiry) in items_to_check
-            if expiry and current_time > expiry
-        ]
-
-        if expired_keys_to_remove:
-            keys_actually_removed_count = 0
-            for key_to_remove in expired_keys_to_remove:
-                if key_to_remove in self.data:
-                    _val, _acc_time, exp_check_final = self.data[key_to_remove]
-                    if exp_check_final and current_time > exp_check_final:
-                        self.remove_key(key_to_remove)
-                        keys_actually_removed_count += 1
-            if keys_actually_removed_count > 0:
-                logger.debug(
-                    f"Cache '{self.name}': Cleaned up {keys_actually_removed_count} expired entries."
+        with self.lock:
+            self.flush()
+            current_time = time.time()
+            try:
+                items_to_check = list(self.data.items())
+            except RuntimeError:
+                logger.warning(
+                    f"Cache '{self.name}': RuntimeError getting items for cleanup, likely high contention. Skipping this cleanup cycle."
                 )
+                return
+
+            expired_keys_to_remove = [
+                k
+                for k, (_, _, expiry) in items_to_check
+                if expiry and current_time > expiry
+            ]
+
+            if expired_keys_to_remove:
+                keys_actually_removed_count = 0
+                for key_to_remove in expired_keys_to_remove:
+                    if key_to_remove in self.data:
+                        _val, _acc_time, exp_check_final = self.data[key_to_remove]
+                        if exp_check_final and current_time > exp_check_final:
+                            self.remove_key(key_to_remove)
+                            keys_actually_removed_count += 1
+                if keys_actually_removed_count > 0:
+                    logger.debug(
+                        f"Cache '{self.name}': Cleaned up {keys_actually_removed_count} expired entries."
+                    )
 
     def is_expired(self) -> bool:
         """Past its TTL and holding nothing in either layer.
@@ -562,6 +615,7 @@ class CacheManager:
 
     def __init__(self, persist: bool = False):
         super().__init__()
+        self._lock = threading.RLock()
         self.caches: Dict[str, Cache] = {}
         self.persist = persist
         self._last_cleanup_time = 0.0  # Throttling for cleanup()
@@ -652,49 +706,70 @@ class CacheManager:
 
     def get_cache(self, cache_name: str, ttl: int = DEFAULT_TTL) -> Cache:
         """Retrieve or create a cache by name."""
-        if cache_name not in self.caches or self.caches[cache_name].is_expired():
-            self.caches[cache_name] = Cache(cache_name, ttl)
-            logger.debug(f"Spun up new cache: {cache_name} with TTL {ttl}s")
+        with self._lock:
+            if cache_name not in self.caches or self.caches[cache_name].is_expired():
+                old_cache = self.caches.get(cache_name)
+                if old_cache is not None:
+                    with old_cache.lock:
+                        old_cache.data.clear()
+                        old_cache.l1_data.clear()
+                        old_cache.metrics.total_size_bytes = 0
+                self.caches[cache_name] = Cache(cache_name, ttl)
+                logger.debug(f"Spun up new cache: {cache_name} with TTL {ttl}s")
 
-        # Apply deferred de-aliasing now that the module-level singleton exists.
-        if cache_name in self._pending_dealias:
-            self._pending_dealias.discard(cache_name)
-            cache = self.caches[cache_name]
-            cache.flush()  # is_expired() no longer flushes; include any L1 items
-            raw_data = {k: v[0] for k, v in cache.data.items()}
-            dealiased = dealias_data(raw_data, cache_name)
-            # Rebuild cache with de-aliased data, preserving TTL/access metadata
-            new_cache = Cache(cache_name, ttl)
-            for k, v in dealiased.items():
-                new_cache.data[k] = (v, time.time(), None)
-            new_cache.dependencies = cache.dependencies
-            new_cache.modified = False
-            self.caches[cache_name] = new_cache
+            # Apply deferred de-aliasing now that the module-level singleton exists.
+            if cache_name in self._pending_dealias:
+                self._pending_dealias.discard(cache_name)
+                cache = self.caches[cache_name]
+                with cache.lock:
+                    cache.flush()  # is_expired() no longer flushes; include any L1 items
+                    was_modified = cache.modified
+                    raw_data = {k: v[0] for k, v in cache.data.items()}
+                    deps_copy = dict(cache.dependencies)
 
-        return self.caches[cache_name]
+                dealiased = dealias_data(raw_data, cache_name)
+                # Rebuild cache with de-aliased data, preserving TTL/access metadata
+                new_cache = Cache(cache_name, ttl)
+                dealiased = self._deduplicate_loaded_entries(
+                    cache_name, dealiased, new_cache.max_size
+                )
+                now = time.time()
+                for k, v in dealiased.items():
+                    new_cache.data[k] = (v, now, None)
+                    new_cache.metrics.total_size_bytes += new_cache._estimate_size(v)
+                new_cache.dependencies = deps_copy
+                new_cache.modified = was_modified or (len(dealiased) < len(raw_data))
+                with cache.lock:
+                    cache.data.clear()
+                    cache.l1_data.clear()
+                    cache.metrics.total_size_bytes = 0
+                self.caches[cache_name] = new_cache
+
+            return self.caches[cache_name]
 
     def cleanup(self, force: bool = False) -> None:
         """Remove expired caches and items, with throttling, and enforce global budget."""
-        now = time.time()
-        if not force and (now - self._last_cleanup_time < 60):
-            return
+        with self._lock:
+            now = time.time()
+            if not force and (now - self._last_cleanup_time < 60):
+                return
 
-        self._last_cleanup_time = now
+            self._last_cleanup_time = now
 
-        # Enforce global budget
-        self._enforce_global_budget()
+            # Enforce global budget
+            self._enforce_global_budget()
 
-        # Existing cleanup logic...
-        for name, cache in list(self.caches.items()):
-            # Clean up items within the cache
-            cache.cleanup_expired()
+            # Existing cleanup logic...
+            for name, cache in list(self.caches.items()):
+                # Clean up items within the cache
+                cache.cleanup_expired()
 
-            # If the whole cache is now empty and expired, remove it
-            if cache.is_expired():
-                if self.persist:
-                    self._save_cache(name)
-                del self.caches[name]
-                logger.debug(f"Spun down expired cache: {name}")
+                # If the whole cache is now empty and expired, remove it
+                if cache.is_expired():
+                    if self.persist and name not in NON_PERSISTENT_CACHES:
+                        self._save_cache(name)
+                    self.caches.pop(name, None)
+                    logger.debug(f"Spun down expired cache: {name}")
 
     def _enforce_global_budget(self) -> None:
         """Monitor total memory usage across all caches and evict if budget exceeded."""
@@ -733,6 +808,13 @@ class CacheManager:
 
                 # First, flush L1 so we have accurate total_size_bytes and can evict from L2
                 active_cache.flush()
+
+                # Preserve the single current aggregation snapshot needed by export_explorer_graph.py
+                if (
+                    active_cache.name == "aggregation_v2_gi"
+                    and len(active_cache.data) <= 1
+                ):
+                    continue
 
                 # Evict 20% of items or until we meet target
                 initial_size: int = active_cache.metrics.total_size_bytes
@@ -802,21 +884,24 @@ class CacheManager:
         if not self.persist:
             return
 
-        saved_count = 0
-        for name, cache in self.caches.items():
-            # Skip caches that hold non-serializable objects (e.g. tree_sitter.Tree)
-            if name in NON_PERSISTENT_CACHES:
-                logger.debug(f"Skipping non-persistent cache '{name}' during save_all.")
-                continue
-            cache.flush()  # Flush L1 to L2 first!
-            if cache.modified:
-                self._save_cache(name)
-                saved_count += 1
+        with self._lock:
+            saved_count = 0
+            for name, cache in list(self.caches.items()):
+                # Skip caches that hold non-serializable objects (e.g. tree_sitter.Tree)
+                if name in NON_PERSISTENT_CACHES:
+                    logger.debug(
+                        f"Skipping non-persistent cache '{name}' during save_all."
+                    )
+                    continue
+                cache.flush()  # Flush L1 to L2 first!
+                if cache.modified:
+                    self._save_cache(name)
+                    saved_count += 1
 
-        if saved_count > 0:
-            logger.info(f"Saved {saved_count} modified caches to disk.")
-        else:
-            logger.debug("No modified caches to save.")
+            if saved_count > 0:
+                logger.info(f"Saved {saved_count} modified caches to disk.")
+            else:
+                logger.debug("No modified caches to save.")
 
     def _wipe_on_disk(self) -> None:
         """Delete all persistent cache files from disk."""
@@ -825,7 +910,7 @@ class CacheManager:
         try:
             removed_count = 0
             for f in os.listdir(CACHE_DIR):
-                if f.endswith(".pkl"):
+                if f.endswith((".pkl", ".pkl.gz")):
                     os.remove(os.path.join(CACHE_DIR, f))
                     removed_count += 1
             if removed_count > 0:
@@ -839,40 +924,48 @@ class CacheManager:
         If persist is True and wipe is False, saves modified caches to disk first.
         If wipe is True, deletes the persistent cache files from disk.
         """
-        if self.persist:
+        with self._lock:
+            if self.persist:
+                if wipe:
+                    self._wipe_on_disk()
+                else:
+                    self.save_all()
+
+            # Clear L1 and L2 for all caches
+            for cache in list(self.caches.values()):
+                with cache.lock:
+                    cache.l1_data.clear()
+                    cache.l1_deps.clear()
+                    cache.data.clear()
+                    cache.metrics.total_size_bytes = 0
+
+            self.caches.clear()
             if wipe:
-                self._wipe_on_disk()
+                logger.info("All caches cleared and wiped from disk.")
             else:
-                self.save_all()
-
-        # Clear L1 and L2 for all caches
-        for cache in self.caches.values():
-            with cache.lock:
-                cache.l1_data.clear()
-                cache.l1_deps.clear()
-                cache.data.clear()
-
-        self.caches.clear()
-        if wipe:
-            logger.info("All caches cleared and wiped from disk.")
-        else:
-            logger.debug("In-memory caches cleared.")
+                logger.debug("In-memory caches cleared.")
 
     def _save_cache(self, cache_name: str) -> None:
-        if cache_name in self.caches:
+        with self._lock:
+            if cache_name in NON_PERSISTENT_CACHES:
+                for ext in (".pkl", ".pkl.gz"):
+                    p = os.path.join(CACHE_DIR, f"{cache_name}{ext}")
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                return
+
+            if cache_name not in self.caches:
+                return
+
             cache = self.caches[cache_name]
-            cache.flush()
+            with cache.lock:
+                cache.flush()
 
-            # Use .pkl.gz for compressed caches
-            extension = ".pkl.gz" if ENABLE_COMPRESSION else ".pkl"
-            cache_file = os.path.join(CACHE_DIR, f"{cache_name}{extension}")
-
-            # Use UUID to ensure uniqueness across threads/processes
-            temp_file = f"{cache_file}.{uuid.uuid4()}.tmp"
-            try:
                 # Ensure there's data to write
                 if not cache.data:
-                    # If cache is empty, don't write an empty file, just ensure old ones are gone
                     for ext in (".pkl", ".pkl.gz"):
                         p = os.path.join(CACHE_DIR, f"{cache_name}{ext}")
                         if os.path.exists(p):
@@ -884,11 +977,20 @@ class CacheManager:
                     return
 
                 current_cache_data_items = list(cache.data.items())
+                deps_snapshot = dict(cache.dependencies)
 
+            # Use .pkl.gz for compressed caches
+            extension = ".pkl.gz" if ENABLE_COMPRESSION else ".pkl"
+            cache_file = os.path.join(CACHE_DIR, f"{cache_name}{extension}")
+
+            # Use UUID to ensure uniqueness across threads/processes
+            temp_file = f"{cache_file}.{uuid.uuid4()}.tmp"
+            try:
+                now = time.time()
                 raw_data = {
                     k: v[0]
                     for k, v in current_cache_data_items
-                    if v[2] is None or v[2] > time.time()
+                    if v[2] is None or v[2] > now
                 }
 
                 # Strip non-picklable keys (e.g. _ts_tree) from dict-valued
@@ -900,7 +1002,7 @@ class CacheManager:
 
                 persistence_data = {
                     "data": aliased_raw_data,
-                    "dependencies": dict(cache.dependencies),
+                    "dependencies": deps_snapshot,
                 }
 
                 if ENABLE_COMPRESSION:
@@ -944,57 +1046,184 @@ class CacheManager:
                     except OSError:
                         pass
 
+    def _deduplicate_loaded_entries(
+        self, cache_name: str, raw_data: Dict[str, Any], max_size: int
+    ) -> Dict[str, Any]:
+        """Keep only the latest schema/mtime version per item and enforce max_size on load."""
+        if not raw_data:
+            return raw_data
+
+        def _parse_group_and_ver(prefix: str) -> Tuple[int, str]:
+            if cache_name == "file_analysis" and prefix.startswith("analyze_file:"):
+                rest = prefix[len("analyze_file:") :]
+                if rest.startswith("v"):
+                    ver_part, sep, path_part = rest[1:].partition(":")
+                    if sep and ver_part.isdigit():
+                        return int(ver_part), f"analyze_file:{path_part}"
+                return 0, f"analyze_file:{rest}"
+            return 0, prefix
+
+        deduped: Dict[str, Any] = raw_data
+        if cache_name in ("file_analysis", "tracker_data_structured"):
+            # Key format: "<prefix>:<mtime_float>:<bool_or_raw_flag>"
+            # For file_analysis, <prefix> may include schema version "analyze_file:v3:<path>".
+            best_by_group: Dict[str, Tuple[Tuple[int, float], str, Any]] = {}
+            passthrough: Dict[str, Any] = {}
+            for key, value in raw_data.items():
+                parts = key.rsplit(":", 2)
+                if len(parts) == 3:
+                    prefix, mtime_str, suffix = parts
+                    schema_ver, canonical_prefix = _parse_group_and_ver(prefix)
+                    group_key = f"{canonical_prefix}:{suffix}"
+                    try:
+                        mtime = float(mtime_str)
+                        rank = (schema_ver, mtime)
+                        prev = best_by_group.get(group_key)
+                        if prev is None or rank >= prev[0]:
+                            best_by_group[group_key] = (rank, key, value)
+                        continue
+                    except ValueError:
+                        if mtime_str == "missing" and group_key in best_by_group:
+                            continue
+                passthrough[key] = value
+
+            # If versioned file_analysis entries exist, drop entries from obsolete schema versions
+            if cache_name == "file_analysis" and best_by_group:
+                max_ver = max(rank[0] for rank, _, _ in best_by_group.values())
+                if max_ver > 0:
+                    best_by_group = {
+                        gk: item
+                        for gk, item in best_by_group.items()
+                        if item[0][0] == max_ver
+                    }
+
+            # Drop any passthrough ":missing:" keys whose group now has a valid timestamped entry
+            filtered_passthrough: Dict[str, Any] = {}
+            for k, v in passthrough.items():
+                parts = k.rsplit(":", 2)
+                if len(parts) == 3 and parts[1] == "missing":
+                    _, canonical_prefix = _parse_group_and_ver(parts[0])
+                    if f"{canonical_prefix}:{parts[2]}" in best_by_group:
+                        continue
+                filtered_passthrough[k] = v
+
+            sorted_best = sorted(best_by_group.values(), key=lambda item: item[0])
+            deduped = dict(filtered_passthrough)
+            for _, k, v in sorted_best:
+                deduped[k] = v
+        elif cache_name == "project_symbol_map_data":
+            # Key format: "project_symbol_map:<mtime_float>"
+            sortable: List[Tuple[float, str, Any]] = []
+            passthrough = {}
+            for key, value in raw_data.items():
+                parts = key.rsplit(":", 1)
+                if len(parts) == 2:
+                    try:
+                        sortable.append((float(parts[1]), key, value))
+                        continue
+                    except ValueError:
+                        pass
+                passthrough[key] = value
+            sortable.sort(key=lambda item: item[0])
+            if sortable:
+                # Remove stale ':missing' entries when real timestamped maps exist
+                passthrough = {
+                    k: v for k, v in passthrough.items() if not k.endswith(":missing")
+                }
+            if max_size > 0:
+                sortable = sortable[-max_size:]
+            # Place passthrough first so tail-slicing always keeps the newest timestamped entries
+            deduped = dict(passthrough)
+            for _, k, v in sortable:
+                deduped[k] = v
+
+        if max_size > 0 and len(deduped) > max_size:
+            items = list(deduped.items())[-max_size:]
+            deduped = dict(items)
+
+        return deduped
+
     def _load_persistent_caches(self) -> None:
         if not os.path.exists(CACHE_DIR):
             return
-        for cache_file in os.listdir(CACHE_DIR):
-            if cache_file.endswith(".pkl") or cache_file.endswith(".pkl.gz"):
-                is_compressed = cache_file.endswith(".pkl.gz")
-                cache_name = cache_file[:-7] if is_compressed else cache_file[:-4]
+        with self._lock:
+            for cache_file in list(os.listdir(CACHE_DIR)):
                 cache_path = os.path.join(CACHE_DIR, cache_file)
-                try:
-                    if os.path.getsize(cache_path) == 0:
-                        logger.warning(
-                            f"Cache file {cache_file} is empty. Deleting it."
-                        )
-                        os.remove(cache_path)
-                        continue
-
-                    if is_compressed:
-                        with gzip.open(cache_path, "rb") as f:
-                            persistence_data = pickle.load(f)
-                    else:
-                        with open(cache_path, "rb") as f:
-                            persistence_data = pickle.load(f)
-
-                    # Store raw (still-aliased) data. De-aliasing is deferred to
-                    # the first get_cache() call so that load_global_key_map() can
-                    # safely use the @cached decorator (which requires the module-level
-                    # `cache_manager` singleton to already be assigned).
-                    raw_data = persistence_data.get("data", {})
-
-                    cache = Cache(cache_name)
-                    for key, value in raw_data.items():
-                        cache.data[key] = (value, time.time(), None)
-                    cache.dependencies = persistence_data.get("dependencies", {})
-                    cache.modified = False  # Reset after loading/population
-                    self.caches[cache_name] = cache
-
-                    # Mark for deferred de-aliasing if applicable
-                    if cache_name == "project_symbol_map_data":
-                        self._pending_dealias.add(cache_name)
-
-                    logger.debug(
-                        f"Loaded persistent cache: {cache_name} (compressed={is_compressed})"
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"Failed to load cache {cache_name} from {cache_file}: {e}"
-                    )
+                if cache_file.endswith(".tmp"):
                     try:
                         os.remove(cache_path)
                     except OSError:
                         pass
+                    continue
+
+                if cache_file.endswith(".pkl") or cache_file.endswith(".pkl.gz"):
+                    is_compressed = cache_file.endswith(".pkl.gz")
+                    cache_name = cache_file[:-7] if is_compressed else cache_file[:-4]
+
+                    if cache_name in NON_PERSISTENT_CACHES:
+                        try:
+                            os.remove(cache_path)
+                            logger.debug(
+                                f"Deleted persisted file for non-persistent cache '{cache_name}': {cache_file}"
+                            )
+                        except OSError:
+                            pass
+                        continue
+
+                    try:
+                        if os.path.getsize(cache_path) == 0:
+                            logger.warning(
+                                f"Cache file {cache_file} is empty. Deleting it."
+                            )
+                            os.remove(cache_path)
+                            continue
+
+                        if is_compressed:
+                            with gzip.open(cache_path, "rb") as f:
+                                persistence_data = pickle.load(f)
+                        else:
+                            with open(cache_path, "rb") as f:
+                                persistence_data = pickle.load(f)
+
+                        # Store raw (still-aliased) data. De-aliasing is deferred to
+                        # the first get_cache() call so that load_global_key_map() can
+                        # safely use the @cached decorator (which requires the module-level
+                        # `cache_manager` singleton to already be assigned).
+                        raw_data = persistence_data.get("data", {})
+
+                        cache = Cache(cache_name)
+                        dedup_data = self._deduplicate_loaded_entries(
+                            cache_name, raw_data, cache.max_size
+                        )
+                        now = time.time()
+                        total_bytes = 0
+                        for key, value in dedup_data.items():
+                            cache.data[key] = (value, now, None)
+                            total_bytes += cache._estimate_size(value)
+                        cache.metrics.total_size_bytes = total_bytes
+                        cache.dependencies = persistence_data.get("dependencies", {})
+                        cache.modified = len(dedup_data) < len(raw_data)
+                        self.caches[cache_name] = cache
+
+                        # Mark for deferred de-aliasing if applicable
+                        if cache_name == "project_symbol_map_data":
+                            self._pending_dealias.add(cache_name)
+
+                        logger.debug(
+                            f"Loaded persistent cache: {cache_name} "
+                            f"(compressed={is_compressed}, entries={len(dedup_data)}/{len(raw_data)}, "
+                            f"est_mb={total_bytes / (1024 * 1024):.1f})"
+                        )
+                    except Exception as e:
+                        logger.error(
+                            f"Failed to load cache {cache_name} from {cache_file}: {e}"
+                        )
+                        try:
+                            os.remove(cache_path)
+                        except OSError:
+                            pass
+
+            self._enforce_global_budget()
 
 
 def get_tracker_cache_key(tracker_path: str, tracker_type: str) -> str:

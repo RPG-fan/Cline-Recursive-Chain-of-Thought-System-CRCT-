@@ -719,8 +719,8 @@ def aggregate_all_dependencies(
 
     def _aggregate_single_tracker(
         tracker_file_path: str,
-    ) -> Dict[Tuple[str, str], Tuple[Optional[str], Set[str]]]:
-        local_links: Dict[Tuple[str, str], Tuple[Optional[str], Set[str]]] = {}
+    ) -> Tuple[str, Dict[Tuple[str, str], str]]:
+        local_links: Dict[Tuple[str, str], str] = {}
         logger.debug(
             f"Aggregation: Processing tracker {os.path.basename(tracker_file_path)}"
         )
@@ -734,13 +734,15 @@ def aggregate_all_dependencies(
             logger.debug(
                 f"Aggregation: Skipping empty/incomplete data in: {os.path.basename(tracker_file_path)}"
             )
-            return local_links
+            return (tracker_file_path, local_links)
 
         # Build ordered KIs for this tracker
         effective_ki_list_for_this_tracker: List[Optional[KeyInfo]] = []
         for _key_in_file, path_in_file in definitions_ordered_from_file:
             norm_p = normalize_path(path_in_file)
-            resolved_ki_for_this_def_entry: Optional[KeyInfo] = current_global_path_to_key_info.get(norm_p)
+            resolved_ki_for_this_def_entry: Optional[KeyInfo] = (
+                current_global_path_to_key_info.get(norm_p)
+            )
             if not resolved_ki_for_this_def_entry:
                 mig_info = path_migration_info.get(norm_p)
                 if mig_info and mig_info[1]:  # has a current global base key
@@ -765,7 +767,7 @@ def aggregate_all_dependencies(
                 f"Effective KIs: {len(effective_ki_list_for_this_tracker)}, File Headers: {len(grid_headers_from_file)}, File Rows: {len(grid_rows_from_file)}. "
                 "Skipping this tracker."
             )
-            return local_links
+            return (tracker_file_path, local_links)
 
         for row_idx, (_row_label_in_file, compressed_row_str) in enumerate(
             grid_rows_from_file
@@ -818,16 +820,12 @@ def aggregate_all_dependencies(
                     link_path = (source_ki_global.norm_path, target_ki_global.norm_path)
 
                     for link in (link_gi, link_path):
-                        res = local_links.get(link)
-                        if res:
-                            existing_char, existing_origins = res
-                        else:
-                            existing_char, existing_origins = None, cast(Set[str], set())
+                        existing_char = local_links.get(link)
                         try:
                             current_priority = get_priority_from_char(dep_char_val)
                             existing_priority = (
                                 get_priority_from_char(existing_char)
-                                if existing_char
+                                if existing_char is not None
                                 else -1
                             )
                         except KeyError:
@@ -837,30 +835,34 @@ def aggregate_all_dependencies(
                             continue
 
                         if current_priority > existing_priority:
-                            local_links[link] = (str(dep_char_val), {tracker_file_path})
+                            local_links[link] = str(dep_char_val)
                         elif current_priority == existing_priority:
-                            if existing_char is not None and dep_char_val == existing_char:
-                                existing_origins.add(tracker_file_path)
-                                local_links[link] = (
-                                    str(existing_char),
-                                    set(existing_origins),
+                            if (
+                                existing_char is not None
+                                and dep_char_val == existing_char
+                            ):
+                                pass
+                            elif existing_char == "n":
+                                # keep existing 'n'
+                                pass
+                            elif dep_char_val == "n":
+                                local_links[link] = "n"
+                            else:
+                                local_links[link] = str(dep_char_val)
+                                logger.debug(
+                                    f"Aggregation conflict (same priority): {link} was '{existing_char}', overwritten by '{dep_char_val}' from {os.path.basename(tracker_file_path)}."
                                 )
-                        elif existing_char == "n":
-                            # keep existing 'n'
-                            pass
-                        elif dep_char_val == "n":
-                            local_links[link] = ("n", {tracker_file_path})
-                        else:
-                            local_links[link] = (str(dep_char_val), {tracker_file_path})
-                            logger.debug(
-                                f"Aggregation conflict (same priority): {link} was '{existing_char}', overwritten by '{dep_char_val}' from {os.path.basename(tracker_file_path)}."
-                            )
             except Exception as e_agg_row:
-                logger.warning(
-                    f"Aggregation: Error processing row {row_idx} for source KI {source_key_gi_str} in {os.path.basename(tracker_file_path)}: {e_agg_row}",
-                    exc_info=False,
+                err_detail = (
+                    f"{type(e_agg_row).__name__}: {e_agg_row}"
+                    if str(e_agg_row)
+                    else repr(e_agg_row)
                 )
-        return local_links
+                logger.warning(
+                    f"Aggregation: Error processing row {row_idx} for source KI {source_key_gi_str} in {os.path.basename(tracker_file_path)}: {err_detail}",
+                    exc_info=True,
+                )
+        return (tracker_file_path, local_links)
 
     # Run per-tracker aggregation in parallel
     tracker_list = list(tracker_paths)
@@ -872,47 +874,41 @@ def aggregate_all_dependencies(
     )
 
     # Merge results
-    for local_links in per_tracker_results:
-        if local_links is None:
+    for tracker_item in per_tracker_results:
+        if tracker_item is None:
             continue
-        for link, (char_val, origins) in local_links.items():
-            # Normalize existing entry types explicitly and ensure we never assign None
+        tracker_file_path, local_links = tracker_item
+        for link, current_char in local_links.items():
             existing_entry = aggregated_links.get(link)
 
-            # Current char is always a concrete str from local_links
-            current_char: str = str(char_val)
-
             if existing_entry is None:
-                existing_char_str: str = ""  # sentinel for "no existing"
-                existing_origins: Set[str] = set()
-                existing_priority = -1
-            else:
-                e_char, e_origins = existing_entry  # e_char: str, e_origins: Set[str]
-                existing_char_str = e_char
-                existing_origins = set(e_origins)
                 try:
-                    existing_priority = get_priority_from_char(existing_char_str)
+                    get_priority_from_char(current_char)
                 except KeyError:
-                    existing_priority = -1
+                    continue
+                aggregated_links[link] = (current_char, {tracker_file_path})
+                continue
 
+            existing_char_str, existing_origins = existing_entry
             try:
+                existing_priority = get_priority_from_char(existing_char_str)
                 current_priority = get_priority_from_char(current_char)
             except KeyError:
                 continue
 
             if current_priority > existing_priority:
-                aggregated_links[link] = (str(current_char), set(origins))
+                aggregated_links[link] = (current_char, {tracker_file_path})
             elif current_priority == existing_priority:
-                if existing_char_str != "" and existing_char_str == current_char:
-                    merged: Set[str] = existing_origins.union(set(origins))
-                    aggregated_links[link] = (str(current_char), merged)
+                if existing_char_str == current_char:
+                    existing_origins.add(tracker_file_path)
                 elif existing_char_str == "n":
                     # keep existing 'n'
                     pass
                 elif current_char == "n":
-                    aggregated_links[link] = ("n", set(origins))
+                    aggregated_links[link] = ("n", {tracker_file_path})
                 else:
-                    aggregated_links[link] = (str(current_char), set(origins))
+                    aggregated_links[link] = (current_char, {tracker_file_path})
+        local_links.clear()
 
     logger.debug(
         f"Aggregation complete. Found {len(aggregated_links)} unique KEY#global_instance directed links."
