@@ -691,14 +691,116 @@ def _load_model(n_ctx: int = 8192):
                     )
                     raise ImportError("llama-cpp-python not installed")
 
-                n_gpu_layers = (
-                    -1 if device == "cuda" else 0
-                )  # -1 = Offload ALL layers to GPU
+                # Reclaim uncollected GC / cache memory before allocating multi-GB native buffers
+                cache_manager.cleanup(force=True)
+                for _ in range(2):
+                    gc.collect()
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+
+                vram_before_text = _free_vram_text()
+                avail_ram_gb = _get_available_ram()
+
+                try:
+                    raw_cfg_layers = ConfigManager().get_embedding_setting(
+                        "qwen3_gpu_layers", -1
+                    )
+                    configured_gpu_layers = (
+                        raw_cfg_layers
+                        if isinstance(raw_cfg_layers, int)
+                        and not isinstance(raw_cfg_layers, bool)
+                        else -1
+                    )
+                except Exception:
+                    configured_gpu_layers = -1
+
+                model_path_cfg = _selected_model_config["path"]
+                # Default to Qwen3-Embedding-4B-Q6_K footprint (~3350 MB, 36 layers, ~95 MB/layer),
+                # scaling dynamically from actual GGUF file size on disk when another model file is used.
+                model_weight_mb = 3350.0
+                try:
+                    if (
+                        isinstance(model_path_cfg, str)
+                        and model_path_cfg
+                        and os.path.exists(model_path_cfg)
+                    ):
+                        file_mb = os.path.getsize(model_path_cfg) / (1024.0 * 1024.0)
+                        if file_mb > 100.0:
+                            model_weight_mb = file_mb * 1.05
+                except Exception:
+                    pass
+                per_layer_mb = max(30.0, model_weight_mb / 36.0)
+
+                supports_kv_quant = True
+                supports_n_ubatch = True
+                try:
+                    import inspect
+
+                    target_callable = (
+                        Llama.__init__ if isinstance(Llama, type) else Llama
+                    )
+                    sig = inspect.signature(target_callable)
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    if not has_var_kw:
+                        if (
+                            "type_k" not in sig.parameters
+                            or "type_v" not in sig.parameters
+                        ):
+                            supports_kv_quant = False
+                        if "n_ubatch" not in sig.parameters:
+                            supports_n_ubatch = False
+                except Exception:
+                    supports_kv_quant = True
+                    supports_n_ubatch = True
+
                 if device == "mps":
                     n_gpu_layers = 0  # MPS not supported by llama-cpp-python
+                    ctx_mem_mb = 0.0
+                    safety_buffer_mb = 512.0
+                else:
+                    # KV cache estimate (~90 MB Q8 / ~180 MB F16 per 2048 ctx) + 512 MB safety reserve.
+                    kv_mb_per_2k = 90.0 if supports_kv_quant else 180.0
+                    ctx_mem_mb = (n_ctx / 2048.0) * kv_mb_per_2k
+                    safety_buffer_mb = 512.0
 
-                # Log callback removed to prevent potential access violations (0xc000001d)
-                # llama_cpp.llama_log_set(None, ctypes.c_void_p())
+                    if device == "cuda":
+                        free_vram_gb = _get_available_vram()
+                        free_vram_mb = free_vram_gb * 1024.0
+                        if free_vram_mb > 0:
+                            if free_vram_mb >= (
+                                model_weight_mb + ctx_mem_mb + safety_buffer_mb
+                            ):
+                                n_gpu_layers = configured_gpu_layers
+                            else:
+                                usable_vram_mb = max(
+                                    0.0, free_vram_mb - ctx_mem_mb - safety_buffer_mb
+                                )
+                                dynamic_layers = max(
+                                    0, min(36, int(usable_vram_mb // per_layer_mb))
+                                )
+                                n_gpu_layers = (
+                                    min(configured_gpu_layers, dynamic_layers)
+                                    if configured_gpu_layers >= 0
+                                    else dynamic_layers
+                                )
+                                logger.info(
+                                    f"Dynamic embedding VRAM allocation: {free_vram_mb:.0f}MB free, "
+                                    f"est context={ctx_mem_mb:.0f}MB, reserve={safety_buffer_mb:.0f}MB -> "
+                                    f"n_gpu_layers={n_gpu_layers}"
+                                )
+                        else:
+                            n_gpu_layers = configured_gpu_layers
+                    else:
+                        n_gpu_layers = 0
+
+                n_batch = 256 if (0 < avail_ram_gb < 1.5) else 512
+                n_threads = min(os.cpu_count() or 4, 8)
 
                 # Suppress "init: embeddings required..." warning via no-op callback
                 # This is the only method that effectively silences the C++ library output.
@@ -722,25 +824,110 @@ def _load_model(n_ctx: int = 8192):
 
                 llama_cpp.llama_log_set(_C_LOG_CALLBACK_REF, ctypes.c_void_p())
 
-                _LLAMA_LOG_TAIL.clear()
-                try:
-                    _model_instance = Llama(
-                        model_path=_selected_model_config["path"],
-                        embedding=True,
-                        n_ctx=n_ctx,
-                        n_batch=512,
-                        n_threads=os.cpu_count(),  # Adjust based on CPU
-                        n_gpu_layers=n_gpu_layers,
-                        use_mmap=True,
-                        use_mlock=False,
-                        flash_attn=True,
-                        verbose=False,
+                def _instantiate_llama(gpu_layers: int, batch_sz: int) -> Any:
+                    base_kwargs: Dict[str, Any] = {
+                        "model_path": model_path_cfg,
+                        "embedding": True,
+                        "n_ctx": n_ctx,
+                        "n_batch": batch_sz,
+                        "n_threads": n_threads,
+                        "n_gpu_layers": gpu_layers,
+                        "use_mmap": True,
+                        "use_mlock": False,
+                        "flash_attn": True,
+                        "verbose": False,
+                    }
+                    ext_kwargs: Dict[str, Any] = dict(base_kwargs)
+                    if supports_n_ubatch:
+                        ext_kwargs["n_ubatch"] = batch_sz
+                    if supports_kv_quant:
+                        ext_kwargs["type_k"] = 8
+                        ext_kwargs["type_v"] = 8
+                    try:
+                        return Llama(**ext_kwargs)
+                    except TypeError as type_err:
+                        if "unexpected keyword argument" in str(type_err):
+                            return Llama(**base_kwargs)
+                        raise
+
+                load_attempts: List[Tuple[int, int, str]] = []
+                seen_attempts: Set[Tuple[int, int]] = set()
+
+                def _add_attempt(layers: int, batch_sz: int, label: str) -> None:
+                    key = (layers, batch_sz)
+                    if key not in seen_attempts:
+                        seen_attempts.add(key)
+                        load_attempts.append((layers, batch_sz, label))
+
+                _add_attempt(n_gpu_layers, n_batch, "primary")
+                if n_batch > 128:
+                    _add_attempt(n_gpu_layers, 128, "reduced_batch")
+                if device == "cuda" and n_gpu_layers != 0:
+                    free_vram_now_mb = _get_available_vram() * 1024.0
+                    upper_partial = (
+                        min(20, max(1, n_gpu_layers // 2)) if n_gpu_layers > 0 else 20
                     )
-                except Exception as e:
+                    if free_vram_now_mb > 0.0:
+                        usable_partial_mb = max(
+                            0.0, free_vram_now_mb - ctx_mem_mb - safety_buffer_mb
+                        )
+                        partial_layers = (
+                            max(
+                                0,
+                                min(
+                                    upper_partial,
+                                    int(usable_partial_mb // per_layer_mb),
+                                ),
+                            )
+                            if usable_partial_mb > 0.0
+                            else 0
+                        )
+                    else:
+                        partial_layers = min(16, upper_partial)
+                    if partial_layers > 0:
+                        _add_attempt(partial_layers, 128, "partial_gpu_offload")
+                    _add_attempt(0, 128, "cpu_fallback")
+
+                _LLAMA_LOG_TAIL.clear()
+                last_err: Optional[Exception] = None
+                for attempt_idx, (try_gpu_layers, try_batch, mode_label) in enumerate(
+                    load_attempts
+                ):
+                    try:
+                        _model_instance = _instantiate_llama(try_gpu_layers, try_batch)
+                        last_err = None
+                        if attempt_idx > 0:
+                            logger.info(
+                                f"Loaded GGUF model {_selected_model_config['name']} via "
+                                f"fallback '{mode_label}' (n_gpu_layers={try_gpu_layers}, "
+                                f"n_batch={try_batch}, n_ctx={n_ctx})."
+                            )
+                        break
+                    except Exception as load_exc:
+                        last_err = load_exc
+                        for _ in range(2):
+                            gc.collect()
+                        if torch.cuda.is_available():
+                            try:
+                                torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+                        if attempt_idx + 1 < len(load_attempts):
+                            next_layers, next_batch, next_label = load_attempts[
+                                attempt_idx + 1
+                            ]
+                            logger.warning(
+                                f"GGUF load attempt '{mode_label}' failed ({load_exc}); "
+                                f"retrying with '{next_label}' (n_gpu_layers={next_layers}, "
+                                f"n_batch={next_batch})."
+                            )
+
+                if last_err is not None:
                     raise RuntimeError(
-                        f"{e} (n_ctx={n_ctx}, free VRAM={_free_vram_text()}; "
+                        f"{last_err} (n_ctx={n_ctx}, free VRAM={_free_vram_text()} "
+                        f"[before={vram_before_text}], free RAM={_get_available_ram():.1f} GiB; "
                         f"llama.cpp: {_llama_log_summary()})"
-                    ) from e
+                    ) from last_err
                 logger.debug(
                     f"Loaded GGUF model: {_selected_model_config['name']} on device: {device}"
                 )
@@ -793,12 +980,28 @@ def _free_vram_text() -> str:
 
 
 def _unload_model():
-    """Unloads the embedding model."""
+    """Unloads the embedding model and deterministically releases VRAM/host buffers."""
     global _model_instance
     if _model_instance is not None:
+        model_ref = _model_instance
         _model_instance = None
-        if torch.cuda.is_available():
+        try:
+            if hasattr(model_ref, "close") and callable(model_ref.close):
+                model_ref.close()
+        except Exception as e:
+            logger.debug(f"Error closing embedding model instance: {e}")
+        del model_ref
+
+    for _ in range(3):
+        gc.collect()
+
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+        except Exception as e:
+            logger.debug(f"CUDA cleanup failed during model unload: {e}")
 
 
 # --- SES (Symbol Essence String) Logic ---
@@ -3158,7 +3361,9 @@ def generate_embeddings(
                     existing_metadata = {}
                     existing_metadata_by_path = {}
                     force = True
-                    index_model_changed = bool(metadata_model) and metadata_model != current_model_name
+                    index_model_changed = (
+                        bool(metadata_model) and metadata_model != current_model_name
+                    )
         except Exception as e:
             logger.warning(f"Failed to load existing metadata: {e}")
 
@@ -3435,10 +3640,15 @@ def generate_embeddings(
     # If the GGUF model cannot load (busy VRAM, drivers), retry once after freeing
     # memory; if it still fails, skip embedding generation for this run and leave the
     # vectors and metadata.json untouched (the run continues on the existing index).
-    if processing_queue and _model_instance is None and _selected_model_config is not None:
+    if (
+        processing_queue
+        and _model_instance is None
+        and _selected_model_config is not None
+    ):
         if _selected_model_config.get("type") == "gguf":
             first_ctx = min(
-                max(cast(int, processing_queue[0]["tokens"]) + 512, 12800), MAX_CONTEXT_LENGTH
+                max(cast(int, processing_queue[0]["tokens"]) + 512, 12800),
+                MAX_CONTEXT_LENGTH,
             )
             load_error: Optional[Exception] = None
             for attempt in range(GGUF_LOAD_ATTEMPTS):
@@ -3500,14 +3710,18 @@ def generate_embeddings(
             current_batch_paths.append(save_path)
 
             if len(current_batch_texts) >= effective_batch_size:
-                written_count += _flush_batch(current_batch_texts, current_batch_paths, written_paths)
+                written_count += _flush_batch(
+                    current_batch_texts, current_batch_paths, written_paths
+                )
                 tracker.update(len(current_batch_texts))
                 current_batch_texts = []
                 current_batch_paths = []
 
         # Flush remaining
         if current_batch_texts:
-            written_count += _flush_batch(current_batch_texts, current_batch_paths, written_paths)
+            written_count += _flush_batch(
+                current_batch_texts, current_batch_paths, written_paths
+            )
             tracker.update(len(current_batch_texts))
 
     failed_count = len(processing_queue) - written_count
@@ -3666,7 +3880,8 @@ def _flush_batch(
     texts: List[str], save_paths: List[str], written_paths: Optional[Set[str]] = None
 ) -> int:
     """Encodes a batch of texts and saves each vector to its path. Returns how many
-    vectors were written (0 when the batch failed); adds their paths to written_paths."""
+    vectors were written (0 when the batch failed); adds their paths to written_paths.
+    """
     if not texts:
         return 0
 

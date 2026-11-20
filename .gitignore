@@ -16,3 +16,4 @@ cline_utils/dependency_system/core/state/**
 cline_docs/backups/*.bak
 
 crct_port_backup**
+cline_docs/crct_phase_audit_agent_plan.md
